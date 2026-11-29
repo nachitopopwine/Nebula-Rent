@@ -5,6 +5,8 @@ Los pilotos reservan naves para viajar a la Luna, Marte, Europa, Titán y otros 
 cada reserva se consulta el **clima espacial real** (llamaradas solares de la NASA) para autorizar
 o suspender la ruta.
 
+> Correcciones del 29-11-2026 y guía paso a paso para levantar todo: [CAMBIOS-Y-EJECUCION.md](CAMBIOS-Y-EJECUCION.md).
+
 ## Arquitectura
 
 ```mermaid
