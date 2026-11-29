@@ -1,0 +1,99 @@
+diff --git a/src/NebulaPagos/Infraestructura/Kafka.cs b/src/NebulaPagos/Infraestructura/Kafka.cs
+index b2642d0..9f21b62 100644
+--- a/src/NebulaPagos/Infraestructura/Kafka.cs
++++ b/src/NebulaPagos/Infraestructura/Kafka.cs
+@@ -67,9 +67,10 @@ public sealed class ConsumidorKafka : BackgroundService
+ 
+         while (!ct.IsCancellationRequested)
+         {
++            ConsumeResult<string, string>? resultado = null;
+             try
+             {
+-                var resultado = consumer.Consume(ct);
++                resultado = consumer.Consume(ct);
+                 await _enrutador.ManejarAsync(resultado.Topic, resultado.Message.Value, ct);
+                 consumer.Commit(resultado);
+             }
+@@ -84,6 +85,11 @@ public sealed class ConsumidorKafka : BackgroundService
+             catch (Exception ex)
+             {
+                 _log.LogError(ex, "Error procesando mensaje; se reintentará en 2 s");
++                // Volver al mensaje que falló: sin esto, el siguiente Consume lo salta y se pierde.
++                if (resultado is not null)
++                {
++                    consumer.Seek(resultado.TopicPartitionOffset);
++                }
+                 await Task.Delay(TimeSpan.FromSeconds(2), ct);
+             }
+         }
+diff --git a/src/NebulaPagos/Infraestructura/MongoCobroRepositorio.cs b/src/NebulaPagos/Infraestructura/MongoCobroRepositorio.cs
+index 7083e22..22118de 100644
+--- a/src/NebulaPagos/Infraestructura/MongoCobroRepositorio.cs
++++ b/src/NebulaPagos/Infraestructura/MongoCobroRepositorio.cs
+@@ -13,6 +13,8 @@ namespace NebulaPagos.Infraestructura;
+ public sealed class MongoCobroRepositorio : ICobroRepositorio
+ {
+     private readonly IMongoCollection<Cobro> _coleccion;
++    private readonly SemaphoreSlim _candadoIndice = new(1, 1);
++    private volatile bool _indiceCreado;
+ 
+     static MongoCobroRepositorio()
+     {
+@@ -28,23 +30,49 @@ public sealed class MongoCobroRepositorio : ICobroRepositorio
+         }
+     }
+ 
++    // El constructor no se conecta a MongoDB: si la base todavía no está lista al iniciar el pod,
++    // el servicio arranca igual y el índice se crea en la primera operación que lo logre.
+     public MongoCobroRepositorio(IMongoClient cliente, string baseDatos)
+     {
+         _coleccion = cliente.GetDatabase(baseDatos).GetCollection<Cobro>("cobros");
+-        _coleccion.Indexes.CreateOne(new CreateIndexModel<Cobro>(
+-            Builders<Cobro>.IndexKeys.Descending(c => c.CreadoEn)));
+     }
+ 
+-    public async Task<Cobro?> ObtenerAsync(string reservaId, CancellationToken ct = default) =>
+-        await _coleccion.Find(c => c.ReservaId == reservaId).FirstOrDefaultAsync(ct);
++    private async Task AsegurarIndiceAsync(CancellationToken ct)
++    {
++        if (_indiceCreado) return;
++        await _candadoIndice.WaitAsync(ct);
++        try
++        {
++            if (_indiceCreado) return;
++            await _coleccion.Indexes.CreateOneAsync(new CreateIndexModel<Cobro>(
++                Builders<Cobro>.IndexKeys.Descending(c => c.CreadoEn)), cancellationToken: ct);
++            _indiceCreado = true;
++        }
++        finally
++        {
++            _candadoIndice.Release();
++        }
++    }
+ 
+-    public Task GuardarAsync(Cobro cobro, CancellationToken ct = default) =>
+-        _coleccion.ReplaceOneAsync(c => c.ReservaId == cobro.ReservaId, cobro,
++    public async Task<Cobro?> ObtenerAsync(string reservaId, CancellationToken ct = default)
++    {
++        await AsegurarIndiceAsync(ct);
++        return await _coleccion.Find(c => c.ReservaId == reservaId).FirstOrDefaultAsync(ct);
++    }
++
++    public async Task GuardarAsync(Cobro cobro, CancellationToken ct = default)
++    {
++        await AsegurarIndiceAsync(ct);
++        await _coleccion.ReplaceOneAsync(c => c.ReservaId == cobro.ReservaId, cobro,
+             new ReplaceOptions { IsUpsert = true }, ct);
++    }
+ 
+-    public async Task<IReadOnlyList<Cobro>> ListarAsync(int limite, CancellationToken ct = default) =>
+-        await _coleccion.Find(FilterDefinition<Cobro>.Empty)
++    public async Task<IReadOnlyList<Cobro>> ListarAsync(int limite, CancellationToken ct = default)
++    {
++        await AsegurarIndiceAsync(ct);
++        return await _coleccion.Find(FilterDefinition<Cobro>.Empty)
+             .SortByDescending(c => c.CreadoEn)
+             .Limit(limite <= 0 ? 50 : limite)
+             .ToListAsync(ct);
++    }
+ }

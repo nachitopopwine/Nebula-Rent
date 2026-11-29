@@ -1,0 +1,135 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index d209656..eb15639 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -26,4 +26,16 @@ jobs:
+     steps:
+       - uses: actions/checkout@v4
+       - uses: helm/kind-action@v1
++      # Las imágenes de GHCR son privadas: el clúster necesita credenciales para descargarlas.
++      # GHCR_TOKEN (secreto del repo) debe ser un token con permiso read:packages.
++      - name: Credenciales de GHCR
++        env:
++          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
++          GHCR_USER: ${{ github.repository_owner }}
++        run: |
++          kubectl apply -f k8s/base/00-namespace.yaml
++          kubectl -n nebula-rent create secret docker-registry ghcr \
++            --docker-server=ghcr.io --docker-username="$GHCR_USER" --docker-password="$GHCR_TOKEN"
++          kubectl -n nebula-rent patch serviceaccount default \
++            -p '{"imagePullSecrets":[{"name":"ghcr"}]}'
+       - run: kubectl apply -k k8s/base && kubectl -n nebula-rent rollout status deploy --timeout=600s
+diff --git a/deploy-local.sh b/deploy-local.sh
+index d051e1b..aad0cf7 100644
+--- a/deploy-local.sh
++++ b/deploy-local.sh
+@@ -13,8 +13,8 @@ fi
+ 
+ for svc in "${SERVICES[@]}"; do
+   echo ">> Construyendo $svc"
+-  docker build -t "ghcr.io/nebula-rent/$svc:local" "$ROOT/$svc"
+-  kind load docker-image "ghcr.io/nebula-rent/$svc:local" --name nebula
++  docker build -t "ghcr.io/nachitopopwine/$svc:local" "$ROOT/$svc"
++  kind load docker-image "ghcr.io/nachitopopwine/$svc:local" --name nebula
+ done
+ 
+ kubectl apply -k "$ROOT/nebula-infra/k8s/overlays/local"
+diff --git a/k8s/base/30-apps.yaml b/k8s/base/30-apps.yaml
+index 39def3b..c8ea702 100644
+--- a/k8s/base/30-apps.yaml
++++ b/k8s/base/30-apps.yaml
+@@ -13,7 +13,7 @@ spec:
+     spec:
+       containers:
+         - name: bff
+-          image: ghcr.io/nebula-rent/nebula-bff:latest
++          image: ghcr.io/nachitopopwine/nebula-bff:latest
+           ports: [{ containerPort: 8000 }]
+           envFrom: [{ configMapRef: { name: nebula-config } }]
+           readinessProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 5 }
+@@ -44,7 +44,7 @@ spec:
+     spec:
+       containers:
+         - name: pilotos
+-          image: ghcr.io/nebula-rent/nebula-pilotos:latest
++          image: ghcr.io/nachitopopwine/nebula-pilotos:latest
+           ports: [{ containerPort: 50051 }]
+           env:
+             - name: DATABASE_URL
+@@ -78,7 +78,7 @@ spec:
+     spec:
+       containers:
+         - name: reservas
+-          image: ghcr.io/nebula-rent/nebula-reservas:latest
++          image: ghcr.io/nachitopopwine/nebula-reservas:latest
+           ports:
+             - { name: grpc, containerPort: 9090 }
+             - { name: http, containerPort: 8080 }
+@@ -117,9 +117,25 @@ spec:
+   template:
+     metadata: { labels: { app: pagos } }
+     spec:
++      # Pagos necesita MongoDB para registrar cobros: esperar a que responda antes de arrancar.
++      initContainers:
++        - name: esperar-mongodb
++          image: mongo:7
++          command: ["sh", "-c"]
++          args:
++            - |
++              until mongosh "$MONGO_URL" --quiet --eval "db.adminCommand('ping')" >/dev/null 2>&1; do
++                echo "Esperando a MongoDB..."; sleep 2
++              done
++          env:
++            - name: MONGO_URL
++              valueFrom: { secretKeyRef: { name: nebula-secrets, key: MONGO_URL } }
++          resources:
++            requests: { cpu: 20m, memory: 64Mi }
++            limits: { cpu: 200m, memory: 256Mi }
+       containers:
+         - name: pagos
+-          image: ghcr.io/nebula-rent/nebula-pagos:latest
++          image: ghcr.io/nachitopopwine/nebula-pagos:latest
+           ports: [{ containerPort: 8080 }]
+           envFrom: [{ configMapRef: { name: nebula-config } }]
+           env:
+@@ -153,7 +169,7 @@ spec:
+     spec:
+       containers:
+         - name: clima-mcp
+-          image: ghcr.io/nebula-rent/nebula-clima-mcp:latest
++          image: ghcr.io/nachitopopwine/nebula-clima-mcp:latest
+           ports: [{ containerPort: 3000 }]
+           envFrom: [{ configMapRef: { name: nebula-config } }]
+           env:
+@@ -186,7 +202,7 @@ spec:
+     spec:
+       containers:
+         - name: frontend
+-          image: ghcr.io/nebula-rent/nebula-frontend:latest
++          image: ghcr.io/nachitopopwine/nebula-frontend:latest
+           ports: [{ containerPort: 8080 }]
+           readinessProbe: { httpGet: { path: /, port: 8080 }, periodSeconds: 5 }
+           resources:
+diff --git a/k8s/overlays/local/kustomization.yaml b/k8s/overlays/local/kustomization.yaml
+index bc2780d..8a814d0 100644
+--- a/k8s/overlays/local/kustomization.yaml
++++ b/k8s/overlays/local/kustomization.yaml
+@@ -4,12 +4,12 @@ kind: Kustomization
+ resources:
+   - ../../base
+ images:
+-  - { name: ghcr.io/nebula-rent/nebula-bff, newTag: local }
+-  - { name: ghcr.io/nebula-rent/nebula-pilotos, newTag: local }
+-  - { name: ghcr.io/nebula-rent/nebula-reservas, newTag: local }
+-  - { name: ghcr.io/nebula-rent/nebula-pagos, newTag: local }
+-  - { name: ghcr.io/nebula-rent/nebula-clima-mcp, newTag: local }
+-  - { name: ghcr.io/nebula-rent/nebula-frontend, newTag: local }
++  - { name: ghcr.io/nachitopopwine/nebula-bff, newTag: local }
++  - { name: ghcr.io/nachitopopwine/nebula-pilotos, newTag: local }
++  - { name: ghcr.io/nachitopopwine/nebula-reservas, newTag: local }
++  - { name: ghcr.io/nachitopopwine/nebula-pagos, newTag: local }
++  - { name: ghcr.io/nachitopopwine/nebula-clima-mcp, newTag: local }
++  - { name: ghcr.io/nachitopopwine/nebula-frontend, newTag: local }
+ patches:
+   - target: { kind: Deployment }
+     patch: |-

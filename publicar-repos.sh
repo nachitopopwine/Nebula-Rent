@@ -17,4 +17,4 @@ for repo in "${REPOS[@]}"; do
 done
 
 echo
-echo "Listo. Recuerda actualizar 'ghcr.io/nebula-rent' por 'ghcr.io/$OWNER' en nebula-infra/k8s si usarás GHCR."
+echo "Listo. Si el dueño no es nachitopopwine, actualiza 'ghcr.io/nachitopopwine' por 'ghcr.io/$OWNER' en nebula-infra/k8s."

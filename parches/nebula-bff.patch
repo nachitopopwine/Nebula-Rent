@@ -1,0 +1,163 @@
+diff --git a/app/clients/pagos.py b/app/clients/pagos.py
+index 61f9fbb..27d5962 100644
+--- a/app/clients/pagos.py
++++ b/app/clients/pagos.py
+@@ -2,10 +2,11 @@
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import json
+ import logging
+ from datetime import datetime, timezone
+-from typing import Any, Callable
++from typing import Any, Awaitable, Callable
+ 
+ from app.errores import ErrorServicioNoDisponible
+ 
+@@ -35,7 +36,11 @@ class PagosKafka:
+         from aiokafka import AIOKafkaProducer
+ 
+         productor = AIOKafkaProducer(bootstrap_servers=brokers, acks="all", enable_idempotence=True)
+-        await productor.start()
++        try:
++            await asyncio.wait_for(productor.start(), timeout=10)
++        except BaseException:
++            await productor.stop()
++            raise
+         return cls(productor)
+ 
+     async def solicitar(self, reserva_id: str, monto: float, token_tarjeta: str) -> None:
+@@ -53,3 +58,42 @@ class PagosKafka:
+ 
+     async def cerrar(self) -> None:
+         await self._productor.stop()
++
++
++class PagosKafkaReconectable:
++    """Conecta con Kafka cuando hace falta y vuelve a intentarlo si el broker no estaba listo.
++
++    Sin esto, si el BFF arranca antes que Kafka (por ejemplo, al reiniciar el clúster),
++    la mutación pagarReserva queda rota hasta reiniciar el pod.
++    """
++
++    def __init__(self, conectar: Callable[[], Awaitable[PagosKafka]]):
++        self._conectar = conectar
++        self._pagos: PagosKafka | None = None
++        self._candado = asyncio.Lock()
++
++    @property
++    def conectado(self) -> bool:
++        return self._pagos is not None
++
++    async def asegurar_conexion(self) -> PagosKafka:
++        if self._pagos is None:
++            async with self._candado:
++                if self._pagos is None:
++                    try:
++                        self._pagos = await self._conectar()
++                    except Exception as e:  # noqa: BLE001 - cualquier fallo al conectar
++                        log.warning("Kafka no disponible: %s", e)
++                        raise ErrorServicioNoDisponible(
++                            "El servicio de pagos no está disponible, intenta nuevamente"
++                        ) from e
++                    log.info("Conectado a Kafka")
++        return self._pagos
++
++    async def solicitar(self, reserva_id: str, monto: float, token_tarjeta: str) -> None:
++        pagos = await self.asegurar_conexion()
++        await pagos.solicitar(reserva_id, monto, token_tarjeta)
++
++    async def cerrar(self) -> None:
++        if self._pagos is not None:
++            await self._pagos.cerrar()
+diff --git a/app/servicios.py b/app/servicios.py
+index e4296d6..89aa95f 100644
+--- a/app/servicios.py
++++ b/app/servicios.py
+@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
+ from typing import Any
+ 
+ from app.config import Config
++from app.errores import ErrorBFF
+ from app.orquestador import Orquestador
+ 
+ log = logging.getLogger(__name__)
+@@ -34,15 +35,16 @@ class Servicios:
+ 
+ async def construir_servicios(cfg: Config) -> Servicios:  # pragma: no cover - cableado real
+     from app.clients.clima import ClimaClient
+-    from app.clients.pagos import PagosKafka
++    from app.clients.pagos import PagosKafka, PagosKafkaReconectable
+     from app.clients.pilotos import PilotosClient
+     from app.clients.reservas import ReservasClient
+ 
++    pagos = PagosKafkaReconectable(lambda: PagosKafka.conectar(cfg.kafka_brokers))
+     try:
+-        pagos = await PagosKafka.conectar(cfg.kafka_brokers)
+-    except Exception as e:  # noqa: BLE001 - el BFF arranca aunque Kafka no esté listo
+-        log.error("Kafka no disponible (%s): la mutación pagarReserva fallará", e)
+-        pagos = None
++        await pagos.asegurar_conexion()
++    except ErrorBFF:
++        # El BFF arranca aunque Kafka no esté listo; se reintenta en el próximo pago.
++        log.error("Kafka no disponible al iniciar: se reintentará al solicitar un pago")
+ 
+     return Servicios(
+         pilotos=PilotosClient.conectar(cfg.pilotos_addr),
+diff --git a/tests/test_modelos_config.py b/tests/test_modelos_config.py
+index daa4f59..2e20014 100644
+--- a/tests/test_modelos_config.py
++++ b/tests/test_modelos_config.py
+@@ -4,7 +4,12 @@ from types import SimpleNamespace
+ 
+ import pytest
+ 
+-from app.clients.pagos import TOPICO_PAGOS_SOLICITADOS, PagosKafka, construir_evento
++from app.clients.pagos import (
++    TOPICO_PAGOS_SOLICITADOS,
++    PagosKafka,
++    PagosKafkaReconectable,
++    construir_evento,
++)
+ from app.config import Config
+ from app.errores import ErrorServicioNoDisponible
+ from app.modelos import (
+@@ -120,3 +125,37 @@ async def test_servicios_cierra_todos_los_clientes_aunque_alguno_falle():
+ 
+     s2 = Servicios(pilotos=PilotosFalso(), reservas=ReservasFalso(), clima=ClimaFalso(), pagos=None)
+     assert s2.orquestador is not None
++
++
++@pytest.mark.anyio
++async def test_pagos_reconectable_reintenta_si_kafka_no_estaba_listo():
++    intentos = []
++    productor = ProductorFalso()
++
++    async def conectar():
++        intentos.append(1)
++        if len(intentos) == 1:
++            raise ConnectionError("kafka aún no responde")
++        return PagosKafka(productor, reloj=lambda: AHORA)
++
++    pagos = PagosKafkaReconectable(conectar)
++    with pytest.raises(ErrorServicioNoDisponible):
++        await pagos.solicitar("r1", 10.0, "tok_x")
++    assert not pagos.conectado
++
++    await pagos.solicitar("r1", 10.0, "tok_x")
++    await pagos.solicitar("r2", 20.0, "tok_x")
++    assert pagos.conectado
++    assert len(intentos) == 2  # reutiliza la conexión una vez establecida
++    assert [clave for _, clave, _ in productor.enviados] == [b"r1", b"r2"]
++
++    await pagos.cerrar()
++    assert productor.detenido
++
++
++@pytest.mark.anyio
++async def test_pagos_reconectable_cerrar_sin_conexion_no_falla():
++    async def conectar():
++        raise ConnectionError("x")
++
++    await PagosKafkaReconectable(conectar).cerrar()

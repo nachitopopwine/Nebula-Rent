@@ -1,0 +1,49 @@
+diff --git a/src/servicio.ts b/src/servicio.ts
+index a1ceeb3..fbf10c7 100644
+--- a/src/servicio.ts
++++ b/src/servicio.ts
+@@ -29,6 +29,8 @@ export interface ResumenClima {
+ }
+ 
+ const TTL_SEGUNDOS = 30 * 60;
++export const RECOMENDACION_SIN_DATOS =
++  "Sin datos de llamaradas de NASA DONKI en este momento. Despegue autorizado con precaución: el riesgo no pudo evaluarse.";
+ const MAX_LLAMARADAS = 10;
+ 
+ export class ClimaService {
+@@ -67,7 +69,12 @@ export class ClimaService {
+     const hasta = this.ahora();
+     const desde = new Date(hasta.getTime() - 3 * 24 * 60 * 60 * 1000);
+     const { llamaradas, origen } = await this.obtener(aFecha(desde), aFecha(hasta));
+-    return { ...evaluarRuta(destino, llamaradas), origen };
++    const evaluacion = evaluarRuta(destino, llamaradas);
++    if (origen === "SIN_DATOS") {
++      // Sin datos no podemos afirmar que la ventana esté despejada.
++      evaluacion.recomendacion = RECOMENDACION_SIN_DATOS;
++    }
++    return { ...evaluacion, origen };
+   }
+ 
+   destinos(): readonly Destino[] {
+diff --git a/test/servicio.test.ts b/test/servicio.test.ts
+index 1ed556c..1bc8ab9 100644
+--- a/test/servicio.test.ts
++++ b/test/servicio.test.ts
+@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
+ import { MemoriaCache } from "../src/cache.js";
+ import type { Llamarada } from "../src/dominio.js";
+ import { NasaClient } from "../src/nasa.js";
+-import { ClimaService, type FuenteLlamaradas } from "../src/servicio.js";
++import { ClimaService, RECOMENDACION_SIN_DATOS, type FuenteLlamaradas } from "../src/servicio.js";
+ 
+ const AHORA = new Date("2026-11-11T12:00:00Z");
+ const llamaradas: Llamarada[] = [
+@@ -60,6 +60,8 @@ describe("ClimaService", () => {
+     );
+     const r = await s.climaEspacial();
+     expect(r).toMatchObject({ origen: "SIN_DATOS", totalLlamaradas: 0, nivelRiesgo: "BAJO", mayorClase: null });
++    const ruta = await s.evaluarRuta("Marte");
++    expect(ruta).toMatchObject({ origen: "SIN_DATOS", autorizado: true, recomendacion: RECOMENDACION_SIN_DATOS });
+   });
+ 
+   it("evalúa rutas con los últimos 3 días", async () => {
