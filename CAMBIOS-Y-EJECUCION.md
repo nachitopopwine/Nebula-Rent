@@ -6,7 +6,7 @@ Este documento resume los fallos encontrados al revisar el proyecto completo, la
 
 El proyecto cumple los requisitos del taller: BFF con GraphQL, comunicación por gRPC, Kafka y REST, cinco lenguajes, cuatro motores de base de datos, un Dockerfile por servicio, despliegue en Kubernetes, cobertura sobre el 60 % y un pipeline por repositorio.
 
-El flujo completo (crear piloto, reservar, pagar y ver la reserva en `APROBADO`) funcionó en el clúster kind. Al reiniciar Docker aparecieron fallos de arranque que se corrigen en los parches de la carpeta [`parches/`](parches).
+El flujo completo (crear piloto, reservar, pagar y ver la reserva en `APROBADO`) funcionó en el clúster kind. Las correcciones de arranque están integradas en los servicios que fija `staging`.
 
 ## Problemas encontrados y correcciones
 
@@ -14,19 +14,17 @@ El flujo completo (crear piloto, reservar, pagar y ver la reserva en `APROBADO`)
 |---|---|---|---|
 | 1 | `nebula-bff` | El BFF se conectaba a Kafka solo al arrancar. Si Kafka aún no estaba listo, `pagarReserva` fallaba hasta reiniciar el pod. Como `/health` seguía en "ok", Kubernetes no lo reiniciaba. | Nueva clase `PagosKafkaReconectable`: si no hay conexión, se vuelve a intentar en el siguiente pago. Si la conexión falla, el productor se cierra para no dejarlo abierto. |
 | 2 | `nebula-pagos` | El constructor de `MongoCobroRepositorio` creaba un índice de forma síncrona. Si MongoDB no respondía en 30 s, el proceso terminaba con una excepción no controlada. Se observaron 13 reinicios. | El índice se crea en la primera operación que logra conectarse. El servicio arranca aunque Mongo todavía no esté disponible. |
-| 3 | `nebula-pagos` | Si un mensaje de Kafka fallaba por un error transitorio (Mongo o Reservas caídos), el consumidor no volvía a ese mensaje. El pago quedaba `PENDIENTE` hasta reiniciar el pod. | Tras un error, el consumidor hace `Seek` al mensaje fallido y lo reintenta cada 2 s. Los mensajes con JSON inválido se siguen descartando, así que no se reintentan indefinidamente. |
+| 3 | `nebula-pagos` | Un error transitorio de MongoDB o Reservas puede dejar un pago pendiente. | Se conserva el comportamiento de `staging`. Tras un error, el consumidor vuelve a suscribirse desde el último offset confirmado. Los mensajes con JSON inválido se descartan. |
 | 4 | `nebula-clima-mcp` | El endpoint `FLR` de NASA DONKI responde 404, y el fallo es del lado de la NASA. Sin datos, la ruta se informaba como "Ventana despejada", lo que es engañoso. | Cuando `origen` es `SIN_DATOS`, la recomendación indica que el riesgo no pudo evaluarse. El despegue sigue autorizado para no bloquear las reservas. |
 | 5 | `nebula-infra` | Los manifiestos usaban `ghcr.io/nebula-rent/...`, pero los pipelines publican en `ghcr.io/nachitopopwine/...`. El job `e2e-kind` no podía descargar las imágenes. | Se renombraron las imágenes en `k8s/base`, en el overlay local y en `deploy-local.sh`. El job `e2e-kind` crea un secreto de descarga a partir de `secrets.GHCR_TOKEN`. |
 | 6 | `nebula-infra` | Pagos arrancaba antes que MongoDB al levantar el clúster en frío. | Se agregó el `initContainer` `esperar-mongodb`, que espera con `mongosh` hasta que Mongo responde. |
-| 7 | `nebula-infra` | Al reiniciar el nodo, Pilotos terminaba sin PostgreSQL y Reservas sin MySQL, y nginx (Frontend) no iniciaba porque no resolvía `bff` (`host not found in upstream`). Se observaron hasta 3 reinicios con `Error/1` por pod. | Se agregaron los `initContainers` `esperar-postgres` (`pg_isready`), `esperar-mysql` (`mysqladmin ping`) y `esperar-dns-bff` (`getent hosts bff`). Usan imágenes que el clúster ya tiene. |
+| 7 | `nebula-infra` | Al reiniciar el nodo, Pilotos terminaba sin PostgreSQL y Reservas sin MySQL, y nginx (Frontend) no iniciaba porque no resolvía `bff` (`host not found in upstream`). Se observaron hasta 3 reinicios con `Error/1` por pod. | Se agregaron contenedores de inicio. Pilotos espera a PostgreSQL, Reservas espera a MySQL y el frontend comprueba que puede conectarse al BFF. |
 
 En este repositorio también se actualizó el mensaje final de `publicar-repos.sh` con el nuevo nombre de las imágenes.
 
-### Pruebas realizadas
+### Pruebas de la revisión original
 
-| Componente | Resultado |
-|---|---|
-Las seis suites se ejecutaron con los parches aplicados, igual que en su pipeline:
+Las seis suites se ejecutaron con los parches aplicados, igual que en su pipeline.
 
 | Componente | Resultado |
 |---|---|
@@ -48,24 +46,13 @@ En el clúster kind se probaron estos escenarios:
 - **MongoDB caído durante un pago:** el pago quedó `PENDIENTE`. Al volver Mongo, Pagos reintentó el mensaje y la reserva pasó a `APROBADO`.
 - **NASA sin datos:** `evaluarRuta` devolvió la nueva recomendación.
 
-## Aplicar los parches
+## Correcciones integradas en staging
 
-Los parches de [`parches/`](parches) deben aplicarse en el repositorio de cada servicio. Se generaron sobre el código del commit `dd54e3f`, que coincide con las imágenes desplegadas. Si un repositorio tiene commits posteriores, usar `git apply -3` para resolver diferencias.
+La rama `staging` fija las versiones corregidas de BFF, Clima, Pagos e Infraestructura. Los archivos de [`parches/`](parches) quedan como referencia de la propuesta original.
 
-```bash
-git clone --recurse-submodules https://github.com/nachitopopwine/Nebula-Rent.git
-cd Nebula-Rent
+El 30 de noviembre se verificó la integración en kind. Pasaron 34 pruebas de BFF (98,28 %), 40 de Clima (98,4 %) y 26 de Pagos (96,64 %). Los seis despliegues quedaron listos. La reserva `e8c54db3-72bf-4a94-a4c5-c1af1fd01e84`, para dos días en la Luna por 2.400 créditos, quedó `CONFIRMADA` con el pago `APROBADO`.
 
-for repo in nebula-bff nebula-clima-mcp nebula-pagos nebula-infra; do
-  (cd "$repo" && git checkout main && git pull && git apply "../parches/$repo.patch" \
-    && git add -A && git commit -m "Corregir arranque y reintentos (revisión 29-11-2026)" && git push)
-done
-
-# Registrar los nuevos commits de los submódulos en el repositorio principal
-git add nebula-bff nebula-clima-mcp nebula-pagos nebula-infra
-git commit -m "Actualizar submódulos con las correcciones de arranque"
-git push
-```
+En una prueba de recuperación, el pago de la reserva `563b72f8-8327-4354-b07f-528a2c36e00b` quedó `PENDIENTE` con MongoDB detenido. Pasó a `APROBADO` al restablecer MongoDB, sin reenviar el pago.
 
 Para usar el job manual `e2e-kind` de `nebula-infra`, crear en ese repositorio el secreto `GHCR_TOKEN`: un token de GitHub con permiso `read:packages`.
 
@@ -86,7 +73,7 @@ Se recomienda asignar a Docker al menos 8 GB de memoria, porque el clúster ejec
 ### 1. Clonar el proyecto
 
 ```bash
-git clone --recurse-submodules https://github.com/nachitopopwine/Nebula-Rent.git
+git clone --branch staging --recurse-submodules https://github.com/nachitopopwine/Nebula-Rent.git
 cd Nebula-Rent
 ```
 
