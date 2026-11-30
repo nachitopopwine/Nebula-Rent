@@ -18,6 +18,7 @@ El flujo completo (crear piloto, reservar, pagar y ver la reserva en `APROBADO`)
 | 4 | `nebula-clima-mcp` | El endpoint `FLR` de NASA DONKI responde 404, y el fallo es del lado de la NASA. Sin datos, la ruta se informaba como "Ventana despejada", lo que es engañoso. | Cuando `origen` es `SIN_DATOS`, la recomendación indica que el riesgo no pudo evaluarse. El despegue sigue autorizado para no bloquear las reservas. |
 | 5 | `nebula-infra` | Los manifiestos usaban `ghcr.io/nebula-rent/...`, pero los pipelines publican en `ghcr.io/nachitopopwine/...`. El job `e2e-kind` no podía descargar las imágenes. | Se renombraron las imágenes en `k8s/base`, en el overlay local y en `deploy-local.sh`. El job `e2e-kind` crea un secreto de descarga a partir de `secrets.GHCR_TOKEN`. |
 | 6 | `nebula-infra` | Pagos arrancaba antes que MongoDB al levantar el clúster en frío. | Se agregó el `initContainer` `esperar-mongodb`, que espera con `mongosh` hasta que Mongo responde. |
+| 7 | `nebula-infra` | Al reiniciar el nodo, Pilotos terminaba sin PostgreSQL y Reservas sin MySQL, y nginx (Frontend) no iniciaba porque no resolvía `bff` (`host not found in upstream`). Se observaron hasta 3 reinicios con `Error/1` por pod. | Se agregaron los `initContainers` `esperar-postgres` (`pg_isready`), `esperar-mysql` (`mysqladmin ping`) y `esperar-dns-bff` (`getent hosts bff`). Usan imágenes que el clúster ya tiene. |
 
 En este repositorio también se actualizó el mensaje final de `publicar-repos.sh` con el nuevo nombre de las imágenes.
 
@@ -25,13 +26,23 @@ En este repositorio también se actualizó el mensaje final de `publicar-repos.s
 
 | Componente | Resultado |
 |---|---|
+Las seis suites se ejecutaron con los parches aplicados, igual que en su pipeline:
+
+| Componente | Resultado |
+|---|---|
 | BFF | `ruff` sin errores, 34 tests aprobados, cobertura 98,28 % |
-| Clima MCP | `tsc` sin errores, 40 tests aprobados, cobertura 98,4 % |
+| Pilotos | `go vet` sin errores, tests con PostgreSQL real, cobertura 94,0 % |
+| Reservas | `mvn verify` aprobado, cobertura 95,0 % de líneas |
 | Pagos | 25 tests aprobados, cobertura 96,5 % de líneas |
+| Clima MCP | `tsc` sin errores, 40 tests aprobados, cobertura 98,4 % |
+| Frontend | `tsc` sin errores, 12 tests aprobados, cobertura 100 % |
 | Infra | `kubectl apply --dry-run=server` sin errores |
+
+`deploy-local.sh` construyó las seis imágenes desde cero y desplegó el sistema en 2 min 21 s.
 
 En el clúster kind se probaron estos escenarios:
 
+- **Reinicio en frío del nodo** (`docker restart nebula-control-plane`, equivalente a reiniciar Docker): todos los pods quedaron listos en 78 s con un solo reinicio cada uno, el del propio nodo, y sin terminaciones con error. Después, sin intervención manual, el flujo piloto → reserva → pago llegó a `APROBADO` en unos 3 s.
 - **Kafka caído al iniciar el BFF:** con Kafka detenido, el pago devolvió un error claro. Al volver Kafka, el pago llegó a `APROBADO` sin reiniciar el BFF.
 - **MongoDB y Pagos reiniciados a la vez:** Pagos esperó en `Init` y arrancó sin reinicios.
 - **MongoDB caído durante un pago:** el pago quedó `PENDIENTE`. Al volver Mongo, Pagos reintentó el mensaje y la reserva pasó a `APROBADO`.
@@ -146,7 +157,7 @@ curl -s $G -H 'Content-Type: application/json' \
 
 - **Detener:** cerrar Docker Desktop o ejecutar `docker stop nebula-control-plane`. Los datos quedan en los volúmenes.
 - **Reanudar:** iniciar Docker. El clúster vuelve solo y, con las correcciones, los servicios se recuperan sin reinicios manuales.
-- **Redesplegar tras cambiar código:** volver a ejecutar `./deploy-local.sh` y luego `kubectl -n nebula-rent rollout restart deploy`.
+- **Redesplegar tras cambiar código:** volver a ejecutar `./deploy-local.sh` y luego `kubectl -n nebula-rent rollout restart deploy`. El reinicio es necesario porque las imágenes conservan la etiqueta `:local`: sin él, Kubernetes ve el Deployment `unchanged` y los pods siguen con la imagen anterior.
 - **Eliminar todo:** `kind delete cluster --name nebula`.
 
 ### Ejecutar las pruebas de un servicio

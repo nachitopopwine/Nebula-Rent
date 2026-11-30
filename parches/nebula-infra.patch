@@ -35,7 +35,7 @@ index d051e1b..aad0cf7 100644
  
  kubectl apply -k "$ROOT/nebula-infra/k8s/overlays/local"
 diff --git a/k8s/base/30-apps.yaml b/k8s/base/30-apps.yaml
-index 39def3b..c8ea702 100644
+index 39def3b..428bca7 100644
 --- a/k8s/base/30-apps.yaml
 +++ b/k8s/base/30-apps.yaml
 @@ -13,7 +13,7 @@ spec:
@@ -47,8 +47,18 @@ index 39def3b..c8ea702 100644
            ports: [{ containerPort: 8000 }]
            envFrom: [{ configMapRef: { name: nebula-config } }]
            readinessProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 5 }
-@@ -44,7 +44,7 @@ spec:
+@@ -42,9 +42,17 @@ spec:
+   template:
+     metadata: { labels: { app: pilotos } }
      spec:
++      # Pilotos termina si PostgreSQL no responde al iniciar: esperar a la base.
++      initContainers:
++        - name: esperar-postgres
++          image: postgres:16-alpine
++          command: ["sh", "-c", "until pg_isready -h postgres -p 5432 -q; do echo 'Esperando a PostgreSQL...'; sleep 2; done"]
++          resources:
++            requests: { cpu: 20m, memory: 32Mi }
++            limits: { cpu: 200m, memory: 256Mi }
        containers:
          - name: pilotos
 -          image: ghcr.io/nebula-rent/nebula-pilotos:latest
@@ -56,8 +66,18 @@ index 39def3b..c8ea702 100644
            ports: [{ containerPort: 50051 }]
            env:
              - name: DATABASE_URL
-@@ -78,7 +78,7 @@ spec:
+@@ -76,9 +84,17 @@ spec:
+   template:
+     metadata: { labels: { app: reservas } }
      spec:
++      # Spring Boot termina si MySQL no acepta conexiones al iniciar: esperar a la base.
++      initContainers:
++        - name: esperar-mysql
++          image: mysql:8.4
++          command: ["sh", "-c", "until mysqladmin ping -h mysql --connect-timeout=2 --silent; do echo 'Esperando a MySQL...'; sleep 2; done"]
++          resources:
++            requests: { cpu: 20m, memory: 32Mi }
++            limits: { cpu: 200m, memory: 256Mi }
        containers:
          - name: reservas
 -          image: ghcr.io/nebula-rent/nebula-reservas:latest
@@ -65,7 +85,7 @@ index 39def3b..c8ea702 100644
            ports:
              - { name: grpc, containerPort: 9090 }
              - { name: http, containerPort: 8080 }
-@@ -117,9 +117,25 @@ spec:
+@@ -117,9 +133,25 @@ spec:
    template:
      metadata: { labels: { app: pagos } }
      spec:
@@ -92,7 +112,7 @@ index 39def3b..c8ea702 100644
            ports: [{ containerPort: 8080 }]
            envFrom: [{ configMapRef: { name: nebula-config } }]
            env:
-@@ -153,7 +169,7 @@ spec:
+@@ -153,7 +185,7 @@ spec:
      spec:
        containers:
          - name: clima-mcp
@@ -101,8 +121,18 @@ index 39def3b..c8ea702 100644
            ports: [{ containerPort: 3000 }]
            envFrom: [{ configMapRef: { name: nebula-config } }]
            env:
-@@ -186,7 +202,7 @@ spec:
+@@ -184,9 +216,17 @@ spec:
+   template:
+     metadata: { labels: { app: frontend } }
      spec:
++      # nginx resuelve el upstream "bff" al arrancar y no inicia si el DNS aún no responde.
++      initContainers:
++        - name: esperar-dns-bff
++          image: ghcr.io/nachitopopwine/nebula-frontend:latest
++          command: ["sh", "-c", "until getent hosts bff >/dev/null; do echo 'Esperando DNS de bff...'; sleep 2; done"]
++          resources:
++            requests: { cpu: 20m, memory: 32Mi }
++            limits: { cpu: 200m, memory: 256Mi }
        containers:
          - name: frontend
 -          image: ghcr.io/nebula-rent/nebula-frontend:latest
